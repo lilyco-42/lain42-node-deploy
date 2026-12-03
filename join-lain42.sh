@@ -40,11 +40,13 @@ ok "已获取 ${COUNT} 个节点定义 (server=${SERVER_IP})"
 
 # 上传并合并到 lain42.top:/opt/studio-billing/proxy-extras.json
 info "正在合并到 ${LAIN42_SSH}:/opt/studio-billing/proxy-extras.json 并触发实测健康/吞吐审核..."
+scp -q -o StrictHostKeyChecking=no "$TMP_JSON" "${LAIN42_SSH}:/tmp/lain42-join-nodes.json"
 ssh -o StrictHostKeyChecking=no "$LAIN42_SSH" "DIALER_PROXY='${DIALER_PROXY}' python3 - << 'PY'
 import json, os, shutil, socket, sys, time
 from pathlib import Path
 
-new_nodes = json.loads(sys.stdin.read())
+new_nodes = json.loads(Path('/tmp/lain42-join-nodes.json').read_text(encoding='utf-8'))
+Path('/tmp/lain42-join-nodes.json').unlink(missing_ok=True)
 dialer = os.environ.get('DIALER_PROXY', '').strip()
 
 extras_path = Path('/opt/studio-billing/proxy-extras.json')
@@ -77,10 +79,11 @@ merged = [x for x in existing if (x.get('server'), x.get('type')) not in new_key
 extras_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 print(f'Merged {len(new_nodes)} nodes into proxy-extras.json (total={len(merged)})')
 PY
-" < "$TMP_JSON"
+"
 
 info "正在主站运行真实 HTTPS 探活与 4MB 吞吐测速..."
 ssh -o StrictHostKeyChecking=no "$LAIN42_SSH" "
+  set -e
   python3 /opt/studio-billing/lyco-official-health.py
   python3 /opt/studio-billing/lyco-throughput-audit.py
   systemctl restart studio-billing
@@ -89,19 +92,5 @@ ssh -o StrictHostKeyChecking=no "$LAIN42_SSH" "
 "
 ok "已成功接入 lain42.top 生产线路池并生效！"
 
-# 同步备份 JSON 片段到本机 dev.lain42.top 数据目录 (供 lain42-portal 订阅模板引用)
-PORTAL_NODES_FILE="/home/lilyco/code/lilyco/apps/lain42-portal/data/extra_nodes.json"
-if [[ -d "$(dirname "$PORTAL_NODES_FILE")" ]]; then
-  python3 - "$TMP_JSON" "$PORTAL_NODES_FILE" << 'PY'
-import json, sys
-from pathlib import Path
-new_nodes = json.loads(Path(sys.argv[1]).read_text())
-dst = Path(sys.argv[2])
-cur = json.loads(dst.read_text()) if dst.exists() else []
-keys = {(n["server"], n["type"]) for n in new_nodes}
-merged = [x for x in cur if (x.get("server"), x.get("type")) not in keys] + new_nodes
-dst.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
-print(f"Synced {len(new_nodes)} nodes to {dst} (total={len(merged)})")
-PY
-  ok "已同步写入 dev.lain42.top 门户节点清单: ${PORTAL_NODES_FILE}"
-fi
+LAIN42_SSH="$LAIN42_SSH" bash "$(dirname "$0")/sync-dev-health.sh" \
+  || warn "主站已更新，dev 审核同步失败，可单独运行 sync-dev-health.sh 重试"
